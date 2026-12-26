@@ -27,7 +27,7 @@ logger = logging.getLogger("pipcat.master_server")
 
 PORT = int(os.getenv("PORT", os.getenv("PIPCAT_PORT", "8765")))
 BACKEND_URL = os.getenv("DJERY_BACKEND_URL", "http://127.0.0.1:8000")
-VOICE_REVISION = "2026-12-26-v3-multilingual"
+VOICE_REVISION = "2026-12-26-v4-time-colon-fix"
 
 brain_pipeline = DjeryBrainPipeline(backend_url=BACKEND_URL)
 stt_manager = UnifiedSTTManager(language="fr")

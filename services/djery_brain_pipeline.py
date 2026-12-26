@@ -219,7 +219,7 @@ class DjeryBrainPipeline:
         # 6. Clean extra spaces and punctuation
         t = re.sub(r'\s*,\s*', ', ', t)
         t = re.sub(r'(?:,\s*){2,}', ', ', t)
-        t = re.sub(r'\s*:\s*', ': ', t)
+        t = re.sub(r'(?<!\d)[ \t]*:[ \t]*|[ \t]*:(?!\d{2}\b)[ \t]*', ': ', t)
         t = re.sub(r'\s+', ' ', t).strip()
 
         return t

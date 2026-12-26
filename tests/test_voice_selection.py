@@ -5,6 +5,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from main import detect_spoken_language, get_voice_for_language  # noqa: E402
+from services.djery_brain_pipeline import DjeryBrainPipeline  # noqa: E402
 from services.tts_service import normalize_text_for_tts, resolve_voice_alias  # noqa: E402
 
 
@@ -94,6 +95,19 @@ class TestTtsNormalization(unittest.TestCase):
         self.assertEqual(detect_spoken_language("Hola, ¿cuál es el horario del viernes?"), "es")
         self.assertEqual(detect_spoken_language("Hallo, wann haben Sie am Freitag geöffnet?"), "de")
         self.assertEqual(detect_spoken_language("Freitag haben wir von 10:00 bis 00:00 geoeffnet."), "de")
+
+    def test_end_to_end_clean_and_normalize_preserves_time_colons(self):
+        cases = [
+            ("en", "Friday we are open from 10:00 to 00:00.", "Friday we are open from 10 AM to midnight."),
+            ("fr", "Ouvert de 10:00 à 00:00. Voici nos Pizza : Margherita 10.00 €.", "Ouvert de 10 heures à minuit. Voici nos Pizza: Margherita 10 euros."),
+            ("es", "Viernes estamos abiertos de 10:00 a 00:00.", "Viernes estamos abiertos de 10 en punto a medianoche."),
+            ("de", "Freitag haben wir von 10:00 bis 00:00 geoeffnet.", "Freitag haben wir von 10 Uhr bis Mitternacht geöffnet."),
+            ("en", "Kitchen closes at 10:00:00 and pickup at 19:30.", "Kitchen closes at 10 AM and pickup at 7:30 PM."),
+        ]
+        for lang, raw, expected in cases:
+            cleaned = DjeryBrainPipeline.clean_text_for_speech(raw, lang)
+            normalized = normalize_text_for_tts(cleaned, lang)
+            self.assertEqual(normalized, expected, f"[{lang}] cleaned={cleaned!r}")
 
 
 if __name__ == "__main__":
