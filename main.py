@@ -1,3 +1,5 @@
+import aiohttp
+from aiohttp import web
 import asyncio
 import io
 import json
@@ -6,15 +8,17 @@ import os
 import random
 import re
 import time
-import websockets
 from typing import Optional, Dict, Any
 from dotenv import load_dotenv
 
 from services.vad_service import SileroVAD
 from services.stt_service import UnifiedSTTManager
-from services.tts_service import UnifiedTTSManager
+from services.tts_service import UnifiedTTSManager, resolve_voice_alias
 from services.djery_brain_pipeline import DjeryBrainPipeline
 from services.telnyx_bridge import TelnyxFrameSerializer
+from services.call_context import CallContext, CallIdentityError
+from services.call_session import CallSession, SessionConfig, FILLERS
+from services.echo_filter import EchoGuard
 
 load_dotenv()
 
@@ -23,125 +27,57 @@ logger = logging.getLogger("pipcat.master_server")
 
 PORT = int(os.getenv("PORT", os.getenv("PIPCAT_PORT", "8765")))
 BACKEND_URL = os.getenv("DJERY_BACKEND_URL", "http://127.0.0.1:8000")
+VOICE_REVISION = "2026-12-26-v3-multilingual"
 
 brain_pipeline = DjeryBrainPipeline(backend_url=BACKEND_URL)
 stt_manager = UnifiedSTTManager(language="fr")
 tts_manager = UnifiedTTSManager(language="fr")
-vad_service = SileroVAD()
+
+def _float_env(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, default))
+    except (TypeError, ValueError):
+        return default
+
 
 async def handle_telnyx_stream(websocket, path):
     """
-    Handles live Telnyx TeXML bidirectional phone call streaming.
+    Handles one live phone call (Twilio / Telnyx media stream).
+
+    All the logic (listening while thinking, interruption, history trimming) lives in
+    services/call_session.py. Everything that identifies the call (restaurant, language, call id,
+    call token) comes from the stream parameters Laravel put in the TwiML, and nothing is shared
+    between two calls: each has its own conversation, history and voice-activity detector.
     """
     logger.info(f"[TELNYX CALL CONNECTED] Inbound media stream from {websocket.remote_address}")
-    serializer = TelnyxFrameSerializer()
-    audio_buffer = bytearray()
-    session_context = {
-        "restaurant_slug": "djery-classic",
-        "conversation_id": "telnyx_call",
-        "customer_phone": None,
-        "language": "fr"
-    }
-    messages_history = []
-    is_speaking = False
+    config = SessionConfig(
+        barge_in_ms=int(_float_env("BARGE_IN_MS", 120)),
+        barge_in_lockout_s=_float_env("BARGE_IN_LOCKOUT_S", 0.3),
+        speaking_margin=_float_env("BARGE_IN_MARGIN", 2.0),
+    )
+    session = CallSession(
+        websocket=websocket,
+        serializer=TelnyxFrameSerializer(),
+        vad=SileroVAD(speech_hangover_ms=_float_env("VAD_HANGOVER_MS", 800.0)),  # per call: it keeps state about the speaker
+        stt=stt_manager,
+        tts=tts_manager,
+        brain=brain_pipeline,
+        voice_for_language=get_voice_for_language,
+        config=config,
+    )
 
     try:
         async for raw_msg in websocket:
-            data = json.loads(raw_msg)
-            event_type = data.get("event")
-
-            if event_type == "start":
-                start_data = data.get("start", {})
-                serializer.stream_id = data.get("streamSid") or data.get("stream_id") or start_data.get("streamSid") or start_data.get("stream_id")
-                custom_params = start_data.get("customParameters") or start_data.get("custom_parameters") or {}
-                session_context["restaurant_slug"] = custom_params.get("restaurant_slug") or "djery-classic"
-                session_context["customer_phone"] = custom_params.get("caller_phone") or custom_params.get("from")
-                session_context["language"] = custom_params.get("language", "fr")
-                logger.info(f"[TELEPHONY SESSION STARTED] Stream ID: {serializer.stream_id} for Restaurant: {session_context['restaurant_slug']}")
-
-                # Play instant greeting to caller
-                greeting_text = "Bonjour et bienvenue chez Djery Classic ! Comment puis-je vous aider aujourd'hui ?"
-                messages_history.append({"role": "assistant", "content": greeting_text})
-                try:
-                    is_speaking = True
-                    audio_bytes = await tts_manager.generate_audio_bytes(greeting_text, language=session_context["language"], voice_name="fr-FR-DeniseNeural")
-                    if audio_bytes:
-                        media_msg = serializer.build_media_message(audio_bytes, input_sample_rate=16000)
-                        await websocket.send(media_msg)
-                except Exception as greet_err:
-                    logger.error(f"[TELEPHONY GREETING ERR] {greet_err}")
-                finally:
-                    is_speaking = False
-
-            elif event_type == "media":
-                payload_b64 = data.get("media", {}).get("payload", "")
-                if not payload_b64:
-                    continue
-
-                pcm_16k = serializer.decode_inbound_media(payload_b64)
-                
-                # Interruption / Barge-in check
-                if is_speaking and vad_service.is_speech(pcm_16k):
-                    logger.info("[BARGE-IN TRIGGERED] User interrupted assistant speech. Clearing output buffer...")
-                    await websocket.send(serializer.build_clear_message())
-                    is_speaking = False
-
-                audio_buffer.extend(pcm_16k)
-                vad_event = vad_service.process_frame(pcm_16k)
-
-                # Finalize audio segment ONLY when 800ms silence hangover elapses (speech_ended)
-                # OR when safety buffer limit (15 seconds / 480,000 bytes) is reached.
-                should_finalize = vad_event["speech_ended"] or (len(audio_buffer) >= 480000)
-
-                if should_finalize and len(audio_buffer) > 0:
-                    chunk_to_process = bytes(audio_buffer)
-                    audio_buffer.clear()
-                    vad_service.reset_state()
-
-                    # Only run STT if speech was detected in segment or audio contains substantial frames
-                    if vad_event.get("has_spoken_in_segment") or len(chunk_to_process) >= 16000:
-                        t0 = time.perf_counter()
-                        user_text = await stt_manager.transcribe_audio(chunk_to_process, language=session_context["language"])
-                        stt_ms = (time.perf_counter() - t0) * 1000
-
-                        if user_text and user_text.strip():
-                            logger.info(f"[CALLER SPOKE - SINGLE TURN] '{user_text}' (STT Latency: {stt_ms:.1f}ms)")
-
-                            # Stream turn to Djery Brain
-                            t_brain_start = time.perf_counter()
-                            first_sentence_sent = False
-
-                            async for chunk in brain_pipeline.execute_turn_stream(
-                                restaurant_slug=session_context["restaurant_slug"],
-                                message=user_text,
-                                conversation_id=session_context["conversation_id"],
-                                customer_phone=session_context["customer_phone"],
-                                messages_history=messages_history,
-                                language=session_context["language"]
-                            ):
-                                sentence_text = chunk["text"]
-                                t_tts_start = time.perf_counter()
-                                audio_out = await tts_manager.generate_audio_bytes(sentence_text)
-                                tts_ms = (time.perf_counter() - t_tts_start) * 1000
-
-                                if len(audio_out) > 0:
-                                    is_speaking = True
-                                    if not first_sentence_sent:
-                                        ttfb_total = (time.perf_counter() - t0) * 1000
-                                        logger.info(f"[PERCEIVED LATENCY - TIME TO FIRST AUDIO] {ttfb_total:.1f}ms (STT: {stt_ms:.1f}ms, Brain: {chunk['brain_latency_ms']:.1f}ms, TTS TTFB: {tts_ms:.1f}ms)")
-                                        first_sentence_sent = True
-
-                                    # Send audio frame to Telnyx
-                                    await websocket.send(serializer.build_media_message(audio_out, input_sample_rate=16000))
-
-            elif event_type == "stop":
-                logger.info(f"[TELNYX CALL ENDED] Stream ID: {serializer.stream_id}")
+            try:
+                data = json.loads(raw_msg)
+            except Exception:
+                continue
+            if not await session.handle_event(data):
                 break
-
-    except websockets.exceptions.ConnectionClosed:
-        logger.info("[TELNYX WS CLOSED] Connection disconnected")
     except Exception as e:
-        logger.error(f"[TELNYX WS ERROR] {e}")
+        logger.info(f"[TELNYX WS DISCONNECTED]: {e}")
+    finally:
+        await session.close()
 
 
 def detect_spoken_language(text: str) -> str:
@@ -170,7 +106,10 @@ def detect_spoken_language(text: str) -> str:
         "cuenta", "la cuenta", "para llevar", "a domicilio", "somos", "personas", 
         "uno", "una", "dos", "tres", "cuatro", "cinco", "seis", "siete", "ocho", "nueve", "diez", 
         "hoy", "mañana", "manana", "esta noche", "tienen", "hay", "cuánto", "cuanto", "precio", 
-        "a qué hora", "sí", "si", "vale"
+        "a qué hora", "sí", "si", "vale",
+        "horario", "horarios", "abiertos", "abrimos", "abierto", "viernes", "lunes", "martes",
+        "miércoles", "miercoles", "jueves", "sábado", "sabado", "domingo", "cuál", "cual",
+        "dónde", "donde", "estamos"
     ]
     es_score = sum(1 for w in es_words if re.search(rf"\b{re.escape(w)}\b", low))
 
@@ -181,7 +120,9 @@ def detect_spoken_language(text: str) -> str:
         "einen tisch", "reservieren", "reservierung", "uhr", "haben", "speisekarte", "karte", 
         "rechnung", "bestellen", "bestellung", "abholen", "liefern", "essen", "trinken", "wir sind", 
         "personen", "ein", "eine", "zwei", "drei", "vier", "fünf", "funf", "sechs", "sieben", 
-        "acht", "neun", "zehn", "heute", "morgen", "ja", "nein"
+        "acht", "neun", "zehn", "heute", "morgen", "ja", "nein",
+        "wann", "freitag", "montag", "dienstag", "mittwoch", "donnerstag", "samstag", "sonntag",
+        "geöffnet", "geoeffnet", "öffnungszeiten", "oeffnungszeiten", "offen", "geschlossen", "wo"
     ]
     de_score = sum(1 for w in de_words if re.search(rf"\b{re.escape(w)}\b", low))
 
@@ -221,24 +162,49 @@ def detect_spoken_language(text: str) -> str:
 
 def get_voice_for_language(lang: str, configured_voice: Optional[str] = None, v_map: Optional[dict] = None) -> str:
     """
-    Selects the optimal neural voice for the given language.
-    Respects user-configured voice model if specified, otherwise uses language default map.
+    Selects a native neural speaker voice matching the target spoken language.
+    Preserves gender preference from configured_voice, and only reuses configured_voice
+    directly when its locale prefix already matches the target language family.
     """
-    clean_lang = "fr" if lang in ["fr", "be", "auto", None] else lang
+    raw_lang = (lang or "fr").lower().strip()
+    if raw_lang in ("auto", ""):
+        clean_lang = "fr"
+    else:
+        clean_lang = raw_lang
 
-    if isinstance(v_map, dict) and clean_lang in v_map and v_map[clean_lang] and v_map[clean_lang] != "auto":
-        return v_map[clean_lang]
+    family = "fr" if clean_lang in ("fr", "be") else clean_lang
 
-    if configured_voice and configured_voice != "auto":
-        return configured_voice.strip()
+    if isinstance(v_map, dict):
+        mapped = v_map.get(clean_lang) or v_map.get(family)
+        if mapped and mapped != "auto":
+            return resolve_voice_alias(str(mapped).strip())
 
-    auto_map = {
-        "fr": "fr-FR-DeniseNeural",
+    male_hints = ("andrew", "brian", "henri", "remy", "gerard", "ryan", "alvaro", "conrad", "florian", "yves", "christoph", "male")
+    is_male = False
+    cfg = resolve_voice_alias((configured_voice or "").strip())
+    if cfg and cfg != "auto":
+        cfg_lower = cfg.lower()
+        is_male = any(h in cfg_lower for h in male_hints)
+        cfg_prefix = cfg_lower.split("-", 1)[0] if "-" in cfg_lower else ""
+        if cfg_prefix == family:
+            return cfg
+
+    female_map = {
+        "fr": "fr-FR-VivienneMultilingualNeural",
+        "be": "fr-BE-CharlineNeural",
         "en": "en-US-AvaMultilingualNeural",
-        "es": "es-ES-ElviraNeural",
-        "de": "de-DE-ConradNeural",
+        "es": "es-ES-XimenaNeural",
+        "de": "de-DE-SeraphinaMultilingualNeural",
     }
-    return auto_map.get(clean_lang, "fr-FR-DeniseNeural")
+    male_map = {
+        "fr": "fr-FR-RemyMultilingualNeural",
+        "be": "fr-BE-GerardNeural",
+        "en": "en-US-BrianMultilingualNeural",
+        "es": "es-ES-AlvaroNeural",
+        "de": "de-DE-FlorianMultilingualNeural",
+    }
+    native_map = male_map if is_male else female_map
+    return native_map.get(clean_lang, native_map.get(family, native_map["fr"]))
 
 
 async def handle_browser_client(websocket, path):
@@ -254,6 +220,9 @@ async def handle_browser_client(websocket, path):
         "last_spoken_language": "fr",
     }
     messages_history = []
+    # The browser microphone picks up the speakers: what the assistant says must not come back as the caller.
+    echo_guard = EchoGuard(tail_s=2.5)
+    MP3_BYTES_PER_SECOND = 6000.0  # Edge-TTS speaks at roughly 48 kbit/s
 
     try:
         async for raw_message in websocket:
@@ -333,8 +302,15 @@ async def handle_browser_client(websocket, path):
 
                         # Synthesize initial greeting audio with low-latency neural voice
                         v_name = get_voice_for_language(current_lang, session_config.get("voice_name"), session_config.get("voice_language_map"))
-                        audio_bytes = await tts_manager.generate_audio_bytes(greeting_text, language=current_lang, voice_name=v_name)
+                        audio_bytes = await tts_manager.generate_audio_bytes(
+                            greeting_text,
+                            language=current_lang,
+                            voice_name=v_name,
+                            rate=session_config.get("voice_rate", "+0%"),
+                            pitch=session_config.get("voice_pitch", "+0Hz"),
+                        )
                         greet_ms = (time.perf_counter() - t0) * 1000
+                        echo_guard.assistant_said(greeting_text, len(audio_bytes or b"") / MP3_BYTES_PER_SECOND)
 
                         # Send transcript payload to UI at the EXACT same instant audio begins
                         await websocket.send(json.dumps({
@@ -401,7 +377,13 @@ async def handle_browser_client(websocket, path):
                     prompt_text = pool[min(count, len(pool) - 1)]
 
                     v_name = get_voice_for_language(req_lang, session_config.get("voice_name"), session_config.get("voice_language_map"))
-                    audio_bytes = await tts_manager.generate_audio_bytes(prompt_text, language=req_lang, voice_name=v_name)
+                    audio_bytes = await tts_manager.generate_audio_bytes(
+                        prompt_text,
+                        language=req_lang,
+                        voice_name=v_name,
+                        rate=session_config.get("voice_rate", "+0%"),
+                        pitch=session_config.get("voice_pitch", "+0Hz"),
+                    )
 
                     await websocket.send(json.dumps({
                         "type": "transcript",
@@ -441,6 +423,10 @@ async def handle_browser_client(websocket, path):
                     req_lang = data.get("language") or session_config.get("language", "auto")
 
             if not user_text:
+                continue
+
+            if msg_type != "text_prompt" and echo_guard.is_echo(user_text):
+                logger.info(f"[BROWSER ECHO DROPPED] '{user_text}' is the assistant's own voice coming back through the microphone")
                 continue
 
             user_clean_norm = re.sub(r'[^\w\s]', '', user_text.strip().lower())
@@ -506,18 +492,42 @@ async def handle_browser_client(websocket, path):
             turn_state = {}
             brain_latency = 0
 
-            async for chunk in brain_pipeline.execute_turn_stream(
-                restaurant_slug=session_config.get("restaurant_slug", "djery-classic"),
-                message=user_text,
-                conversation_id=session_config.get("conversation_id", f"voice_session_{int(time.time()*1000)}"),
-                messages_history=messages_history,
-                language=current_lang
-            ):
-                full_reply = chunk.get("full_content") or chunk["text"]
-                full_assistant_reply = full_reply
-                chunks_to_speak.append(chunk["text"])
-                turn_state = chunk.get("state") or turn_state
-                brain_latency = chunk.get("brain_latency_ms", brain_latency)
+            async def run_brain():
+                nonlocal full_assistant_reply, turn_state, brain_latency
+                async for chunk in brain_pipeline.execute_turn_stream(
+                    restaurant_slug=session_config.get("restaurant_slug", "djery-classic"),
+                    message=user_text,
+                    conversation_id=session_config.get("conversation_id", f"voice_session_{int(time.time()*1000)}"),
+                    messages_history=messages_history,
+                    language=current_lang
+                ):
+                    full_assistant_reply = chunk.get("full_content") or chunk["text"]
+                    chunks_to_speak.append(chunk["text"])
+                    turn_state = chunk.get("state") or turn_state
+                    brain_latency = chunk.get("brain_latency_ms", brain_latency)
+
+            brain_task = asyncio.ensure_future(run_brain())
+            done, _ = await asyncio.wait({brain_task}, timeout=3.0)
+            if not done:
+                # The brain is slow: say "one moment" once instead of leaving the caller in silence.
+                filler_text = FILLERS.get(current_lang, FILLERS["fr"])
+                try:
+                    filler_audio = await tts_manager.generate_audio_bytes(
+                        filler_text,
+                        language=current_lang,
+                        voice_name=get_voice_for_language(current_lang, session_config.get("voice_name"), session_config.get("voice_language_map")),
+                        rate=session_config.get("voice_rate", "+0%"),
+                        pitch=session_config.get("voice_pitch", "+0Hz"),
+                    )
+                    echo_guard.assistant_said(filler_text, len(filler_audio or b"") / MP3_BYTES_PER_SECOND)
+                    await websocket.send(json.dumps({"type": "transcript", "role": "assistant", "content": filler_text, "is_filler": True}))
+                    await websocket.send(json.dumps({"type": "audio_start"}))
+                    if filler_audio:
+                        await websocket.send(filler_audio)
+                    await websocket.send(json.dumps({"type": "audio_end"}))
+                except Exception as filler_err:
+                    logger.warning(f"[BROWSER FILLER] could not say 'one moment': {filler_err}")
+            await brain_task
 
             if not chunks_to_speak and full_assistant_reply:
                 chunks_to_speak = [full_assistant_reply]
@@ -525,12 +535,26 @@ async def handle_browser_client(websocket, path):
             if not chunks_to_speak:
                 continue
 
-            v_name = get_voice_for_language(current_lang, session_config.get("voice_name"), session_config.get("voice_language_map"))
+            # Resolve authoritative TTS language from the actual reply so a single-language
+            # configured speaker (e.g. Henri/FR) switches immediately on EN/ES/DE replies.
+            state_lang = str((turn_state or {}).get("language") or "").lower().strip()
+            if state_lang in ("en", "fr", "es", "de", "be"):
+                tts_lang = state_lang
+            else:
+                tts_lang = detect_spoken_language(full_assistant_reply) or current_lang
+
+            v_name = get_voice_for_language(tts_lang, session_config.get("voice_name"), session_config.get("voice_language_map"))
 
             # 1. Synthesize Chunk 0 immediately for ultra-fast lead-in TTFB (~400ms)
             chunk_0 = chunks_to_speak[0]
             t_tts0 = time.perf_counter()
-            audio_0 = await tts_manager.generate_audio_bytes(chunk_0, language=current_lang, voice_name=v_name)
+            audio_0 = await tts_manager.generate_audio_bytes(
+                chunk_0,
+                language=tts_lang,
+                voice_name=v_name,
+                rate=session_config.get("voice_rate", "+0%"),
+                pitch=session_config.get("voice_pitch", "+0Hz"),
+            )
             tts0_ms = (time.perf_counter() - t_tts0) * 1000
             total_ttfb = (time.perf_counter() - t0) * 1000
 
@@ -552,6 +576,7 @@ async def handle_browser_client(websocket, path):
             }))
 
             await websocket.send(json.dumps({"type": "audio_start"}))
+            spoken_bytes = len(audio_0 or b"")
             if audio_0:
                 await websocket.send(audio_0)
 
@@ -561,23 +586,29 @@ async def handle_browser_client(websocket, path):
                     if not next_chunk.strip():
                         continue
                     t_next = time.perf_counter()
-                    audio_next = await tts_manager.generate_audio_bytes(next_chunk, language=current_lang, voice_name=v_name)
+                    audio_next = await tts_manager.generate_audio_bytes(
+                        next_chunk,
+                        language=tts_lang,
+                        voice_name=v_name,
+                        rate=session_config.get("voice_rate", "+0%"),
+                        pitch=session_config.get("voice_pitch", "+0Hz"),
+                    )
                     dur_next = (time.perf_counter() - t_next) * 1000
                     logger.info(f"[AUDIO PIPELINE STREAM] Next chunk ('{next_chunk[:30]}...') ready in {dur_next:.1f}ms ({len(audio_next)}B)")
                     if audio_next:
+                        spoken_bytes += len(audio_next)
                         await websocket.send(audio_next)
 
             # 4. Notify browser that all chunks for this turn have been transmitted
             await websocket.send(json.dumps({"type": "audio_end"}))
 
             if full_assistant_reply:
+                echo_guard.assistant_said(full_assistant_reply, spoken_bytes / MP3_BYTES_PER_SECOND)
                 session_config["last_assistant_speech"] = re.sub(r'[^\w\s]', '', full_assistant_reply.lower())
                 session_config["last_assistant_time"] = time.time()
     except Exception as e:
         logger.info(f"[BROWSER CLIENT DISCONNECTED]: {e}")
 
-import aiohttp
-from aiohttp import web
 
 class WebSocketAdapter:
     def __init__(self, ws):
@@ -606,7 +637,12 @@ class WebSocketAdapter:
             raise StopAsyncIteration
 
 async def http_health(request):
-    return web.json_response({"status": "online", "service": "Djery Pipcat Voice AI Worker", "port": PORT})
+    return web.json_response({
+        "status": "online",
+        "service": "Djery Pipcat Voice AI Worker",
+        "port": PORT,
+        "voice_revision": VOICE_REVISION,
+    })
 
 async def ws_route_handler(request):
     ws = web.WebSocketResponse()

@@ -2,6 +2,7 @@ import aiohttp
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from typing import Dict, Any, List, Optional, AsyncGenerator
@@ -26,7 +27,9 @@ class DjeryBrainPipeline:
         customer_phone: Optional[str] = None,
         messages_history: List[Dict[str, Any]] = None,
         language: str = "fr",
-        is_initial_greeting: bool = False
+        is_initial_greeting: bool = False,
+        voice_session_id: Optional[str] = None,
+        call_token: Optional[str] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """
         Executes turn against Djery Brain API and yields sentence chunks for instant TTS streaming.
@@ -58,9 +61,19 @@ class DjeryBrainPipeline:
             "Accept": "application/json"
         }
 
+        # A real phone call proves which call it is: Laravel then fixes the restaurant, keeps one
+        # conversation per call and records the transcript. Without it the turn is a plain test turn.
+        if voice_session_id:
+            payload["voice_session_id"] = voice_session_id
+            payload["call_token"] = call_token or ""
+
+        worker_secret = os.getenv("VOICE_WORKER_SECRET", "")
+        if worker_secret:
+            headers["X-Djery-Worker-Secret"] = worker_secret
+
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.post(endpoint, json=payload, headers=headers, timeout=10.0) as resp:
+                async with session.post(endpoint, json=payload, headers=headers, timeout=18.0) as resp:
                     brain_ms = (time.perf_counter() - start_brain) * 1000
 
                     if resp.status == 200:
@@ -69,6 +82,7 @@ class DjeryBrainPipeline:
                         if assistant_text:
                             messages_history.append({"role": "assistant", "content": assistant_text})
                         logger.info(f"[DJERY BRAIN ISOLATED LATENCY] Brain (LLM + Tools) completed in {brain_ms:.1f}ms")
+                        logger.info(f"[DJERY BRAIN TEXT] '{assistant_text}'")
 
                         # Smart Voice Chunking: keeps questions and choices unified to prevent gaps/silence
                         sentences = self.chunk_assistant_text_for_speech(assistant_text, language)
@@ -223,26 +237,21 @@ class DjeryBrainPipeline:
         if not clean_speech:
             return []
         
-        # If very short, return as single chunk
-        if len(clean_speech) <= 90:
+        # If <= 260 chars (typical 1-2 sentence voice response), synthesize as a single seamless audio stream
+        if len(clean_speech) <= 260:
             return [clean_speech]
 
-        # Split on sentence terminators (. ! ?) or colons followed by a space
-        raw_sentences = [s.strip() for s in re.split(r'(?<=[.!?:])\s+', clean_speech) if s.strip()]
+        # Split only on real sentence terminators (. ! ?), NEVER on colons (:)
+        raw_sentences = [s.strip() for s in re.split(r'(?<=[.!?])\s+', clean_speech) if s.strip()]
         if not raw_sentences:
             return [clean_speech]
 
         chunks = []
-        # Isolate crisp first sentence (<= 100 chars) for ultra-fast lead-in TTFB
-        first = raw_sentences[0]
-        chunks.append(first)
-
-        # Group remaining sentences into balanced chunks of ~120-180 chars
         current = ""
-        for s in raw_sentences[1:]:
+        for s in raw_sentences:
             if not current:
                 current = s
-            elif len(current) + len(s) < 180:
+            elif len(current) + len(s) < 220:
                 current = f"{current} {s}"
             else:
                 chunks.append(current)
